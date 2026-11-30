@@ -4,7 +4,7 @@
 
 # Zabbix health assessment: 47/100 (F)
 
-**Scope:** whole instance · **Zabbix:** 7.0.3 · **Window:** 7 day(s) · **Generated:** 2026-11-30 16:36
+**Scope:** whole instance · **Zabbix:** 7.0.3 · **Window:** 7 day(s) · **Generated:** 2026-11-30 23:36
 
 | Category | Score | Weight | Deduction |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@
 | Agents | 5 available · 1 unavailable · 2 unknown |
 | Open problems | 6 total · 3 unacknowledged warning+ |
 | Problems by severity | 1 disaster · 2 high · 1 average · 1 warning · 1 info |
-| Coverage | 28 items · 2 unsupported · 5 stale |
+| Coverage | 36 items · 2 unsupported · 5 stale |
 | Alerting | 2 failed alerts · 1 noisy triggers · 120 queued items |
 | Maintenance | 2 host(s) in maintenance · 1 stale proxy(ies) |
 
@@ -70,7 +70,7 @@ Evidence:
 Action: **Assign and work the open high-severity problems**
 Verification: Every high problem has an acknowledgement with an owner and a next action.
 
-### 5. HIGH — 2 item(s) are unsupported (7.1% of collected items)
+### 5. HIGH — 2 item(s) are unsupported (5.6% of collected items)
 
 Unsupported items silently reduce coverage and often indicate expired credentials, missing OIDs, or timeouts.
 
@@ -169,7 +169,7 @@ Verification: No monitored host is silent for more than one hour and stale items
 The oldest delayed item is 16m late. A growing queue means data loss or delayed alerting.
 
 Evidence:
-- Oldest nextcheck: 2026-11-30 16:20 (16m ago)
+- Oldest nextcheck: 2026-11-30 23:19 (16m ago)
 - Queue size: 120 item(s)
 
 Action: **Drain the Zabbix item queue**
@@ -220,8 +220,8 @@ Verification: No host is left in the unmonitored state without a documented reas
 A large maintenance share can hide real incidents and is often left behind after planned work.
 
 Evidence:
-- Cache upgrade (until 2026-11-30 17:36)
-- Bastion patching (until 2026-11-30 18:36)
+- Cache upgrade (until 2026-12-01 00:36)
+- Bastion patching (until 2026-12-01 01:36)
 
 Action: **Review active maintenance windows**
 Verification: Every active maintenance window has an owner, a reason, and an end time.
@@ -385,5 +385,5 @@ Verification: Interface error counters stop increasing over a 24-hour window.
 
 ## Scope and limits
 
-- Analyzed 32 API call(s) in 26 ms; 44 problem events and 28 items were inspected.
+- Analyzed 32 API call(s) in 24 ms; 44 problem events and 36 items were inspected.
 - Times are local to the Harness host; Zabbix stores them in UTC.

@@ -43,7 +43,7 @@ For the top finding, inspect the raw objects before recommending:
 - host problems → `zabbix_problems` with `host` and `unacknowledged_only`;
 - one host → `zabbix_host`;
 - a metric or trend → `zabbix_history` (use 168 h for a weekly pattern);
-- a VPS/server capacity question → `zabbix_capacity` with `periods: [7, 30, 90]`; it reports coverage, p95 peaks, change per day, and a disk forecast;
+- a VPS/server capacity question → `zabbix_capacity` with `periods: [7, 30, 90]`; it reports coverage, p95 peaks, change per day, disk read/write IOPS and await, device utilization, and a disk forecast;
 - anything else → `zabbix_api` with a read-only `.get` method.
 
 Cross-check at least one number from the report against a raw call. If they disagree, report the discrepancy rather than picking the convenient one.
@@ -85,7 +85,7 @@ Separate three cases: host silent (agent/proxy), item unsupported (credentials, 
 Count problems per trigger over the window. Look for a tight threshold, a missing hysteresis, a dependency that should suppress children, or a flapping link. Recommend expression changes with the exact new condition, not "tune the trigger".
 
 ### VPS and server capacity
-Use `zabbix_capacity` instead of stacking three `zabbix_history` calls. Read the 7/30/90 comparison together: a rising 7-day average with a flat 90-day average means a recent change, while a flat 7-day average with a high 90-day p95 means recurring bursts. Treat a window below 50% coverage as partial. For disks, trust the forecast only when the long-window coverage is high; a one-off cleanup can invert a positive slope.
+Use `zabbix_capacity` instead of stacking three `zabbix_history` calls. Read the 7/30/90 comparison together: a rising 7-day average with a flat 90-day average means a recent change, while a flat 7-day average with a high 90-day p95 means recurring bursts. Check disk read/write IOPS together with await and utilization: high IOPS alone is workload, high await or utilization is saturation. On a KVM node, pass `vps` to select one libvirt guest; without it the tool shows the busiest guest. Treat a window below 50% coverage as partial. For disks, trust the forecast only when the long-window coverage is high; a one-off cleanup can invert a positive slope.
 
 ### Disk growth
 Use `zabbix_history` on `vfs.fs.size[<mount>,pused]` for 30 days, or `zabbix_capacity` for a 7/30/90 view. A linear slope gives days-to-full. Distinguish log growth (cleanup), database growth (capacity plan), and one-off artifacts (delete with owner approval).

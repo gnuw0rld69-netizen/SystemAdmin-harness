@@ -11,7 +11,7 @@ The output is an evidence-backed assessment: category scores, findings with host
 | Tool | `zabbix_overview` | Fleet and agent availability, problems by severity, maintenance, proxies, queue |
 | Tool | `zabbix_problems` | Open problems by host, group, severity, age, acknowledgement |
 | Tool | `zabbix_host` | One host: interfaces, templates, problems, coverage, CPU/memory/disk/load, short history |
-| Tool | `zabbix_capacity` | CPU, RAM, and disk comparison over 7/30/90-day windows with coverage and disk forecast |
+| Tool | `zabbix_capacity` | CPU, RAM, disk space, and disk read/write (IOPS, await, utilization) over 7/30/90-day windows |
 | Tool | `zabbix_history` | Item history or trend with last/min/max/average/p95 and a trend line |
 | Tool | `zabbix_analyze` | Scored audit of the instance, a host group, or one host |
 | Tool | `zabbix_report` | Full Markdown report written inside the session working directory |
@@ -130,9 +130,11 @@ Returns interfaces, groups, templates, open problems, item coverage, unsupported
 
 ### `zabbix_capacity`
 
-Parameters: `host` (required), `periods` (array of day windows, default `[7, 30, 90]`).
+Parameters: `host` (required), `periods` (array of day windows, default `[7, 30, 90]`), `vps` (optional libvirt guest id).
 
-Compares CPU, RAM, and the busiest filesystem over each window. It reads Zabbix trends first, falls back to raw history per window, and reports the source plus coverage so an incomplete 90-day row is visible. The result includes averages, p95 of per-bucket maxima, min/max, change per day, and projected days to a full filesystem.
+Compares CPU, RAM, the busiest filesystem, and disk read/write over each window. It reads Zabbix trends first, falls back to raw history per window, and reports the source plus coverage so an incomplete 90-day row is visible. The result includes averages, p95 of per-bucket maxima, min/max, change per day, and projected days to a full filesystem.
+
+Disk I/O is read from `vfs.dev.read.rate`, `vfs.dev.write.rate`, `vfs.dev.read.await`, `vfs.dev.write.await`, `vfs.dev.util`, and `vfs.dev.queue_size` on the busiest device. On a KVM node, pass `vps: "kvm234681"` to compare one guest through `libvirt.qemu.agent.disk.read/write` and `.pused`; without `vps`, the busiest guest is used as a fallback.
 
 Supported item families include classic agent keys (`system.cpu.util`, `vm.memory.utilization`, `vfs.fs.size[...,pused]`), node_exporter-style keys (`node.metrics.pcpu.util`, `node.metrics.fs.mountpoints.pused`), dependent filesystem items (`vfs.fs.dependent.size[...,pused]`), and available/total byte pairs.
 
@@ -184,6 +186,7 @@ node bin/zbx.js overview
 node bin/zbx.js problems --severity 4 --limit 10
 node bin/zbx.js host db-01
 node bin/zbx.js capacity db-01 --periods 7,30,90
+node bin/zbx.js capacity kvm-node --vps kvm234681 --periods 7,30,90
 node bin/zbx.js history db-01 'vfs.fs.size[/var,pused]' --window 168
 node bin/zbx.js analyze --scope group --target 'Linux servers' --days 7
 node bin/zbx.js report --scope instance --path reports/zabbix.md --overwrite

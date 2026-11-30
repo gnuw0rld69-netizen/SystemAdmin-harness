@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 
-import { compareCapacity, renderCapacity } from '../lib/capacity.js'
+import { compareCapacity, discoverIo, renderCapacity } from '../lib/capacity.js'
 import { ZabbixClient } from '../lib/client.js'
 import { resolveConfig } from '../lib/config.js'
 import { startMockZabbix } from './fixtures/mock-server.mjs'
@@ -31,6 +31,10 @@ test('compares CPU, RAM, and disk over the default 7/30/90-day windows', async (
   }
   assert.ok(result.metrics.disk.periods['90'].daysToFull > 0)
   assert.ok(result.notes.some(note => note.includes('Disk /')))
+  assert.equal(result.io.readIops.label, 'Disk read sda')
+  assert.equal(result.io.readIops.periods['90'].samples, 90)
+  assert.equal(result.io.writeIops.periods['30'].samples > 0, true)
+  assert.ok(result.notes.some(note => note.includes('Disk I/O (sda)')))
 })
 
 test('respects a custom period list and renders a comparison table', async () => {
@@ -40,6 +44,7 @@ test('respects a custom period list and renders a comparison table', async () =>
   assert.match(text, /Capacity comparison: web-01/u)
   assert.match(text, /7d avg/u)
   assert.match(text, /30d avg/u)
+  assert.match(text, /Disk I\/O \(sda\)/u)
   assert.doesNotMatch(text, /90d avg/u)
 })
 
@@ -50,4 +55,21 @@ test('reports missing metrics instead of inventing values', async () => {
   assert.equal(result.metrics.disk, null)
   const text = renderCapacity(result)
   assert.match(text, /No CPU, RAM, or disk series/u)
+})
+
+test('discovers per-VPS libvirt read/write and disk usage', () => {
+  const items = [
+    { key_: 'libvirt.qemu.agent.disk.read[kvm1]', lastvalue: '1048576', value_type: '3', lastclock: '1', itemid: '1' },
+    { key_: 'libvirt.qemu.agent.disk.write[kvm1]', lastvalue: '2097152', value_type: '3', lastclock: '1', itemid: '2' },
+    { key_: 'libvirt.qemu.agent.disk.read[kvm2]', lastvalue: '10', value_type: '3', lastclock: '1', itemid: '3' },
+    { key_: 'libvirt.qemu.agent.disk.write[kvm2]', lastvalue: '20', value_type: '3', lastclock: '1', itemid: '4' },
+    { key_: 'libvirt.qemu.agent.disk.pused[kvm1]', lastvalue: '63', value_type: '0', lastclock: '1', itemid: '5' },
+  ]
+  const io = discoverIo(items, { vps: 'kvm1' })
+  assert.equal(io.target, 'kvm1')
+  assert.equal(io.source, 'libvirt')
+  assert.equal(io.metrics.readBytes.item.itemid, '1')
+  assert.equal(io.metrics.writeBytes.item.itemid, '2')
+  const automatic = discoverIo(items)
+  assert.equal(automatic.target, 'kvm1')
 })

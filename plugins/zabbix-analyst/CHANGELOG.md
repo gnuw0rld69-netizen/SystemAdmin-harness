@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- Add disk read/write IOPS, await, utilization, queue depth, and optional throughput to `zabbix_capacity`.
+- Add per-VPS libvirt selection: `zabbix_capacity` accepts `vps` and reads `libvirt.qemu.agent.disk.read/write/pused`.
+- Clamp percentage series to 0–100 so trend counter resets cannot produce negative utilization.
+
 ## 1.1.0
 
 - Add `zabbix_capacity`: CPU, RAM, and busiest-filesystem comparison over 7/30/90-day windows.

@@ -27,7 +27,7 @@ Commands:
   problems [--host NAME] [--group NAME] [--severity 0-5] [--unacked] [--age-days N] [--limit N]
   host NAME [--window HOURS]
   history HOST ITEM [--window HOURS] [--limit N]
-  capacity HOST [--periods 7,30,90]
+  capacity HOST [--vps GUEST] [--periods 7,30,90]
   analyze [--scope instance|group|host] [--target NAME] [--days N] [--detail summary|full]
   report  [--scope instance|group|host] [--target NAME] [--days N] [--path FILE] [--overwrite]
   api METHOD [JSON_PARAMS]
@@ -169,6 +169,7 @@ async function main() {
       : undefined
     process.stdout.write(await runTool(tools, 'zabbix_capacity', {
       host: positional[0],
+      ...flags.vps === 'true' || flags.vps === undefined ? {} : { vps: flags.vps },
       ...periods === undefined || periods.length === 0 ? {} : { periods },
     }) + '\n')
     return 0
