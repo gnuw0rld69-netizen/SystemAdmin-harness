@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Zabbix analyst",
+    "description": "Read-only Zabbix audit tools, an analyst agent preset, and skills for availability, incident, coverage, capacity, and alert-quality analysis.",
+    "detail": "docs/DETAIL.md"
+  }
+}

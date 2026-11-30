@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Zabbix 分析助手",
+    "description": "只读的 Zabbix 审计工具、分析型智能体预设，以及可用性、事件、覆盖、容量和告警质量分析技能。",
+    "detail": "docs/DETAIL.md"
+  }
+}

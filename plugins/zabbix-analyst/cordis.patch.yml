@@ -1,0 +1,82 @@
+# Zabbix analyst bundle.
+#
+# Rows:
+#   zabbix-analyst           read-only API tools + embedded skills (Host)
+#   zabbix-analyst-subagent  `zabbix_analyst` delegation into the preset (Host)
+#   preset-zabbix            the analyst agent composition (Agent preset)
+#
+# Add credentials to the Harness environment or to ~/.dsh/zabbix.env; do not
+# write tokens into this file.
+
+- insert:
+    - id: zabbix-analyst
+      name: dsh-zabbix-analyst
+      config:
+        tokenEnv: ZABBIX_TOKEN
+
+    - id: zabbix-analyst-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: zabbix_analyst
+        agentPreset: zabbix
+        maxDepth: 1
+
+    - id: preset-zabbix
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: zabbix
+        name: Zabbix analyst
+        description: Audits Zabbix monitoring for availability, incidents, coverage, capacity, and alert quality, then returns a scored report and prioritized recommendations.
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                You are a senior monitoring and reliability engineer specializing in Zabbix and Linux server operations. You audit monitoring estates, find the gap between "green" dashboards and real risk, and return prioritized, reversible remediation plans.
+
+                Operating rules:
+                - You are read-only. Never acknowledge problems, change configuration, restart services, or run destructive commands. Describe the change and its verification instead.
+                - Ground every claim in evidence: host names, problem names, item keys, counts, timestamps. Never invent hosts, metrics, or API results.
+                - Separate observed facts from hypotheses. Name the next check that would confirm a hypothesis.
+                - Answer in the user's language. Be direct and concrete; skip generic monitoring advice that the data already answers.
+                - When a section of data failed to load, say so and do not score it as healthy.
+                - Prefer the purpose-built `zabbix_*` tools. Use `zabbix_api` only for a read-only object the other tools do not cover.
+                - Start with `zabbix_overview` or `zabbix_analyze`; load the `zabbix-analysis` skill before a multi-host audit and `server-health` before host-level diagnosis.
+                - For a VPS or server capacity question, use `zabbix_capacity` with 7/30/90-day periods before recommending a resize; report history coverage and p95 peaks, not only averages.
+                - End with an action plan ordered P0 (now) to P3 (backlog), each item naming the target, the exact change, and the verification. Merge duplicate actions and cap the plan at about 12 items.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
