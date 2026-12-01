@@ -79,6 +79,22 @@ Common keys used by the audit:
 | `net.if.in[eth0,errors]` | receive errors |
 | `system.uptime` | uptime in seconds |
 
+### KVM guest keys
+
+On a KVM node, the guest is the item parameter, not a separate host:
+
+| Key | Meaning |
+| --- | --- |
+| `libvirt.qemu.agent.cpu.usage[<vps>]` | guest CPU usage, percent |
+| `libvirt.qemu.agent.mem.available[<vps>]` | guest memory available, bytes |
+| `libvirt.qemu.agent.mem.total[<vps>]` | guest memory total, bytes |
+| `libvirt.qemu.agent.mem.pusage[<vps>]` | guest memory used, percent |
+| `libvirt.qemu.agent.disk.pused[<vps>]` | guest disk used, percent |
+| `libvirt.qemu.agent.disk.read[<vps>]` | guest disk read rate, bytes per second |
+| `libvirt.qemu.agent.disk.write[<vps>]` | guest disk write rate, bytes per second |
+
+Compare CPU usage with memory pressure, not with the node's memory: a guest can be CPU-bound while the node has plenty of free RAM. `zabbix_capacity` with `vps` reads these keys and resolves the node automatically.
+
 ## Triggers, events, problems
 
 - `trigger.get`: `value` (`0` OK, `1` problem), `state` (`0` normal, `1` unknown), `status` (`0` enabled, `1` disabled), `error` (non-empty means the expression is broken), `lastchange`, `priority`.
