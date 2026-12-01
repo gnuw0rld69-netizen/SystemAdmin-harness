@@ -27,7 +27,7 @@ Commands:
   problems [--host NAME] [--group NAME] [--severity 0-5] [--unacked] [--age-days N] [--limit N]
   host NAME [--window HOURS]
   history HOST ITEM [--window HOURS] [--limit N]
-  capacity HOST [--vps GUEST] [--periods 7,30,90]
+  capacity [HOST] [--vps GUEST] [--periods 7,30,90]
   analyze [--scope instance|group|host] [--target NAME] [--days N] [--detail summary|full]
   report  [--scope instance|group|host] [--target NAME] [--days N] [--path FILE] [--overwrite]
   api METHOD [JSON_PARAMS]
@@ -163,12 +163,14 @@ async function main() {
     return 0
   }
   if (command === 'capacity') {
-    if (positional[0] === undefined) throw new Error('capacity requires a host name')
+    if (positional[0] === undefined && (flags.vps === undefined || flags.vps === 'true')) {
+      throw new Error('capacity requires a host name or --vps GUEST')
+    }
     const periods = typeof flags.periods === 'string'
       ? flags.periods.split(',').map(value => Number.parseInt(value.trim(), 10)).filter(Number.isSafeInteger)
       : undefined
     process.stdout.write(await runTool(tools, 'zabbix_capacity', {
-      host: positional[0],
+      host: positional[0] ?? '',
       ...flags.vps === 'true' || flags.vps === undefined ? {} : { vps: flags.vps },
       ...periods === undefined || periods.length === 0 ? {} : { periods },
     }) + '\n')

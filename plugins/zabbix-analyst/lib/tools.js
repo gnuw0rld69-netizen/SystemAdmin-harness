@@ -648,16 +648,16 @@ export function createTools(options) {
     },
     {
       name: 'zabbix_capacity',
-      description: 'Compare CPU, RAM, disk space, and disk read/write (IOPS, await, utilization) on one server or VPS over 7/30/90-day windows. Reads Zabbix trends first and raw history per window, reports coverage, growth per day, and projected disk exhaustion. On a KVM node, pass vps to analyze one libvirt guest.',
+      description: 'Compare CPU, RAM, disk space, and disk read/write (IOPS, await, utilization) on one server or VPS over 7/30/90-day windows. Reads Zabbix trends first and raw history per window, reports coverage, growth per day, and projected disk exhaustion. On a KVM node, pass vps to analyze one libvirt guest; when host is omitted, vps is resolved to its node automatically.',
       parameters: objectSchema({
-        host: { type: 'string', description: 'Host technical name.' },
-        vps: { type: 'string', description: 'Optional libvirt guest id (for example kvm234681) when host is a KVM node.' },
+        host: { type: 'string', description: 'Host technical name; optional when vps is provided.' },
+        vps: { type: 'string', description: 'Libvirt guest id (for example kvm234681); selects libvirt CPU, memory, disk, and read/write metrics.' },
         periods: {
           type: 'array',
           items: { type: 'integer' },
           description: 'Day windows to compare, for example [7, 30, 90]. Defaults to 7, 30, and 90.',
         },
-      }, ['host']),
+      }, []),
       output: TEXT_OUTPUT,
       timeoutMs: 120_000,
       isConcurrencySafe: () => true,

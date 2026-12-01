@@ -44,7 +44,11 @@ function numeric(value) {
  * @param items - all host items.
  * @returns item descriptor or null.
  */
-function pickCpu(items) {
+function pickCpu(items, vps = '') {
+  if (vps !== '') {
+    const guest = items.find(item => itemKeyRoot(item.key_) === 'libvirt.qemu.agent.cpu.usage' && itemKeyParams(item.key_)[0] === vps)
+    if (guest !== undefined) return { kind: 'item', item: guest, label: `VPS ${vps} CPU`, transform: value => clamp(value, 0, 100) }
+  }
   const exact = items.find(item => item.key_ === 'system.cpu.util')
   if (exact !== undefined) return { kind: 'item', item: exact, label: 'CPU', transform: value => clamp(value, 0, 100) }
   const node = items.find(item => item.key_ === 'node.metrics.pcpu.util')
@@ -59,7 +63,16 @@ function pickCpu(items) {
  * @param items - all host items.
  * @returns item or ratio descriptor.
  */
-function pickMemory(items) {
+function pickMemory(items, vps = '') {
+  if (vps !== '') {
+    const guestPused = items.find(item => itemKeyRoot(item.key_) === 'libvirt.qemu.agent.mem.pusage' && itemKeyParams(item.key_)[0] === vps)
+    if (guestPused !== undefined) return { kind: 'item', item: guestPused, label: `VPS ${vps} RAM`, transform: value => clamp(value, 0, 100) }
+    const guestAvailable = items.find(item => itemKeyRoot(item.key_) === 'libvirt.qemu.agent.mem.available' && itemKeyParams(item.key_)[0] === vps)
+    const guestTotal = items.find(item => itemKeyRoot(item.key_) === 'libvirt.qemu.agent.mem.total' && itemKeyParams(item.key_)[0] === vps)
+    if (guestAvailable !== undefined && guestTotal !== undefined) {
+      return { kind: 'ratio', available: guestAvailable, total: guestTotal, label: `VPS ${vps} RAM` }
+    }
+  }
   const utilization = items.find(item => itemKeyRoot(item.key_) === 'vm.memory.utilization')
   if (utilization !== undefined) return { kind: 'item', item: utilization, label: 'RAM', transform: value => clamp(value, 0, 100) }
   const pused = items.find(item => itemKeyRoot(item.key_) === 'vm.memory.size' && itemKeyParams(item.key_)[0]?.toLowerCase() === 'pused')
@@ -154,8 +167,8 @@ function pickDisk(items, vps = '') {
  */
 export function discoverMetrics(items, options = {}) {
   return {
-    cpu: pickCpu(items),
-    memory: pickMemory(items),
+    cpu: pickCpu(items, options.vps ?? ''),
+    memory: pickMemory(items, options.vps ?? ''),
     disk: pickDisk(items, options.vps ?? ''),
   }
 }
@@ -264,6 +277,7 @@ function formatIo(value, unit) {
   if (unit === 'ms') return `${value.toFixed(2)} ms`
   if (unit === 'ops') return `${value.toFixed(1)}/s`
   if (unit === 'bytes') return `${formatBytes(value)}/s`
+  if (unit === 'size') return formatBytes(value)
   return value.toFixed(2)
 }
 
@@ -281,6 +295,31 @@ function formatBytes(value) {
     unit += 1
   }
   return `${size >= 100 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`
+}
+
+/**
+ * Select the per-guest CPU and memory series used for the VPS comparison.
+ * @param items - all host items.
+ * @param vps - libvirt guest id.
+ * @returns guest descriptors keyed by `cpu`, `memAvailable`, `memUsed`.
+ */
+export function discoverGuest(items, vps) {
+  if (vps === '') return null
+  const pick = (root) => items.find(item => itemKeyRoot(item.key_) === root && itemKeyParams(item.key_)[0] === vps)
+  const cpu = pick('libvirt.qemu.agent.cpu.usage')
+  const memAvailable = pick('libvirt.qemu.agent.mem.available')
+  const memUsedPercent = pick('libvirt.qemu.agent.mem.pusage')
+  const memTotal = pick('libvirt.qemu.agent.mem.total')
+  const memUsed = memUsedPercent !== undefined
+    ? { label: `VPS ${vps} memory used`, item: memUsedPercent, unit: 'percent', transform: value => clamp(value, 0, 100) }
+    : memAvailable !== undefined && memTotal !== undefined
+      ? { label: `VPS ${vps} memory used`, kind: 'ratio', available: memAvailable, total: memTotal, unit: 'percent' }
+      : null
+  return {
+    cpu: cpu === undefined ? null : { label: `VPS ${vps} CPU`, item: cpu, unit: 'percent', transform: value => clamp(value, 0, 100) },
+    memAvailable: memAvailable === undefined ? null : { label: `VPS ${vps} memory available`, item: memAvailable, unit: 'size', transform: value => Math.max(0, value) },
+    memUsed,
+  }
 }
 
 /**
@@ -456,7 +495,7 @@ function direction(newer, older) {
  * @param metrics - comparison model.
  * @returns bullet strings.
  */
-function interpretations(metrics, io = {}) {
+function interpretations(metrics, io = {}, guest = {}) {
   const notes = []
   for (const [key, metric] of Object.entries(metrics)) {
     if (metric === null) continue
@@ -476,13 +515,15 @@ function interpretations(metrics, io = {}) {
           : 'headroom is currently adequate'
       notes.push(`${metric.label}: last ${long.last?.toFixed(1) ?? 'n/a'}%, ${longestDays}d max ${long.max?.toFixed(1) ?? 'n/a'}%, ${pressure}, ${forecast}.`)
     } else if (key === 'memory') {
-      const pressure = (metric.periods[String(available[0])]?.avg ?? 0) >= 85 || (long.p95 ?? 0) >= 95
-        ? 'memory pressure is visible in the short window'
+      const maxP95 = Math.max(...available.map(day => metric.periods[String(day)]?.p95 ?? 0))
+      const pressure = (metric.periods[String(available[0])]?.avg ?? 0) >= 85 || maxP95 >= 90
+        ? `memory pressure reached ${maxP95.toFixed(1)}% p95`
         : 'memory pressure is moderate'
       notes.push(`${metric.label}: ${available.map(day => `${day}d avg ${metric.periods[String(day)]?.avg?.toFixed(1) ?? 'n/a'}%`).join(', ')}, ${longestDays}d p95 ${long.p95?.toFixed(1) ?? 'n/a'}%, ${pressure}, trend ${trend}.`)
     } else if (key === 'cpu') {
-      const pressure = (metric.periods[String(available[0])]?.p95 ?? 0) >= 90
-        ? 'CPU saturation is present in the short window'
+      const maxP95 = Math.max(...available.map(day => metric.periods[String(day)]?.p95 ?? 0))
+      const pressure = maxP95 >= 90
+        ? `CPU saturation reached ${maxP95.toFixed(1)}% p95 in the window`
         : 'CPU headroom is adequate'
       notes.push(`${metric.label}: ${available.map(day => `${day}d p95 ${metric.periods[String(day)]?.p95?.toFixed(1) ?? 'n/a'}%`).join(', ')}, ${pressure}, trend ${trend}.`)
     }
@@ -503,8 +544,11 @@ function interpretations(metrics, io = {}) {
       if (read?.samples > 0 || write?.samples > 0) {
         const rateUnit = io.readBytes === undefined && io.readIops === undefined ? 'bytes' : io.readIops === undefined ? 'bytes' : 'ops'
         const parts = []
-        if (read?.samples > 0) parts.push(`read ${formatIo(read.avg, rateUnit)}`)
-        if (write?.samples > 0) parts.push(`write ${formatIo(write.avg, rateUnit)}`)
+        const windowKeys = Object.keys(short)
+        const readValues = windowKeys.map(day => formatIo(io.readIops?.periods[day]?.avg ?? io.readBytes?.periods[day]?.avg, rateUnit)).join(' / ')
+        const writeValues = windowKeys.map(day => formatIo(io.writeIops?.periods[day]?.avg ?? io.writeBytes?.periods[day]?.avg, rateUnit)).join(' / ')
+        if (read?.samples > 0) parts.push(`read ${readValues}`)
+        if (write?.samples > 0) parts.push(`write ${writeValues}`)
         if (readAwait?.samples > 0) parts.push(`r_await ${formatIo(readAwait.avg, 'ms')}`)
         if (writeAwait?.samples > 0) parts.push(`w_await ${formatIo(writeAwait.avg, 'ms')}`)
         if (util?.samples > 0) parts.push(`util ${formatIo(util.avg, 'percent')}`)
@@ -515,6 +559,31 @@ function interpretations(metrics, io = {}) {
         if (awaitValue >= 20) notes.push(`I/O latency is high (${awaitValue.toFixed(1)} ms average); check the backing storage and queue.`)
         if (utilValue >= 80) notes.push(`Device utilization is ${utilValue.toFixed(1)}%; the disk is saturated.`)
         if ((queue?.avg ?? 0) >= 1) notes.push(`Average queue depth is ${queue.avg.toFixed(2)}; requests are waiting.`)
+      }
+    }
+  }
+  if (guest !== null && Object.keys(guest).length > 0) {
+    const vpsLabel = guest.cpu?.label?.replace(/ CPU$/u, '') ?? 'VPS'
+    const first = Object.keys(guest.cpu?.periods ?? guest.memUsed?.periods ?? guest.memAvailable?.periods ?? {})[0]
+    if (first !== undefined) {
+      const cpu = guest.cpu?.periods[first]
+      const used = guest.memUsed?.periods[first]
+      const available = guest.memAvailable?.periods[first]
+      const cpuP95Max = Math.max(...(guest.cpu === undefined ? [0] : Object.values(guest.cpu.periods).map(period => period.p95 ?? 0)))
+      const memUsedMax = Math.max(...(guest.memUsed === undefined ? [0] : Object.values(guest.memUsed.periods).map(period => period.p95 ?? 0)))
+      const parts = []
+      if (cpu?.samples > 0) parts.push(`CPU p95 up to ${cpuP95Max.toFixed(1)}%`)
+      if (used?.samples > 0) parts.push(`memory used up to ${memUsedMax.toFixed(1)}%`)
+      if (available?.samples > 0) parts.push(`memory available ${formatIo(available.avg, 'size')}`)
+      notes.push(`${vpsLabel}: ${parts.join(', ')}.`)
+      const cpuP95 = Math.max(...(guest.cpu === undefined ? [0] : Object.values(guest.cpu.periods).map(period => period.p95 ?? 0)))
+      const memP95 = Math.max(...(guest.memUsed === undefined ? [0] : Object.values(guest.memUsed.periods).map(period => period.p95 ?? 0)))
+      if (cpuP95 >= 90 && memP95 >= 85) {
+        notes.push(`${vpsLabel} has both CPU and memory pressure; fix the workload or resize the guest.`)
+      } else if (cpuP95 >= 90) {
+        notes.push(`${vpsLabel} is CPU-bound: memory has headroom, CPU does not.`)
+      } else if (memP95 >= 85) {
+        notes.push(`${vpsLabel} has memory pressure while CPU has headroom; check for a leak or an undersized memory limit.`)
       }
     }
   }
@@ -534,19 +603,42 @@ export async function compareCapacity(client, options = {}) {
     .filter((value, index, all) => all.indexOf(value) === index)
     .sort((a, b) => a - b)
   const hostName = String(options.host ?? '').trim()
-  if (hostName === '') throw new Error('host is required')
-  let hosts = await client.hosts({
-    output: ['hostid', 'host', 'name', 'status'],
-    selectHostGroups: ['groupid', 'name'],
-    filter: { host: [hostName] },
-  }, { signal })
-  if (hosts.length === 0) {
+  const vps = typeof options.vps === 'string' ? options.vps.trim() : ''
+  if (hostName === '' && vps === '') throw new Error('host or vps is required')
+  let hosts
+  if (hostName === '') {
+    let found = await client.items({
+      output: ['hostid'],
+      filter: { key_: [`libvirt.qemu.agent.cpu.usage[${vps}]`] },
+      limit: 1,
+    }, { signal })
+    if (found.length === 0) {
+      found = await client.items({
+        output: ['hostid'],
+        filter: { key_: [`libvirt.qemu.agent.disk.read[${vps}]`] },
+        limit: 1,
+      }, { signal })
+    }
+    if (found.length === 0) throw new Error(`VPS not found: ${vps}`)
     hosts = await client.hosts({
       output: ['hostid', 'host', 'name', 'status'],
       selectHostGroups: ['groupid', 'name'],
-      search: { host: hostName },
-      limit: 20,
+      hostids: [found[0].hostid],
     }, { signal })
+  } else {
+    hosts = await client.hosts({
+      output: ['hostid', 'host', 'name', 'status'],
+      selectHostGroups: ['groupid', 'name'],
+      filter: { host: [hostName] },
+    }, { signal })
+    if (hosts.length === 0) {
+      hosts = await client.hosts({
+        output: ['hostid', 'host', 'name', 'status'],
+        selectHostGroups: ['groupid', 'name'],
+        search: { host: hostName },
+        limit: 20,
+      }, { signal })
+    }
   }
   if (hosts.length === 0) throw new Error(`Host not found: ${hostName}`)
   const host = hosts.find(candidate => candidate.host.toLowerCase() === hostName.toLowerCase()) ?? hosts[0]
@@ -556,7 +648,6 @@ export async function compareCapacity(client, options = {}) {
     monitored: true,
     limit: 5_000,
   }, { signal })
-  const vps = typeof options.vps === 'string' ? options.vps.trim() : ''
   const discovered = discoverMetrics(items, { vps })
   const metrics = {}
   for (const [key, metric] of Object.entries(discovered)) {
@@ -592,6 +683,25 @@ export async function compareCapacity(client, options = {}) {
       }
     }
   }
+  const guestDefinition = discoverGuest(items, vps)
+  const guest = {}
+  if (guestDefinition !== null) {
+    for (const [key, definition] of Object.entries(guestDefinition)) {
+      if (definition === null) continue
+      const windows = {}
+      for (const days of periods) {
+        windows[String(days)] = definition.kind === 'ratio'
+          ? await readWindow(client, definition, days, signal)
+          : await readWindow(client, { kind: 'item', item: definition.item, transform: definition.transform }, days, signal)
+      }
+      guest[key] = {
+        label: definition.label,
+        key: definition.kind === 'ratio' ? `${definition.available.key_} / ${definition.total.key_}` : definition.item.key_,
+        unit: definition.unit,
+        periods: windows,
+      }
+    }
+  }
   return {
     generatedAt: Math.floor(Date.now() / 1_000),
     host: {
@@ -606,7 +716,8 @@ export async function compareCapacity(client, options = {}) {
     io: ioMetrics,
     ioTarget: io?.target ?? null,
     ioSource: io?.source ?? null,
-    notes: interpretations(metrics, ioMetrics),
+    guest: Object.keys(guest).length === 0 ? null : guest,
+    notes: interpretations(metrics, ioMetrics, guest),
   }
 }
 
@@ -667,6 +778,21 @@ export function renderCapacity(result) {
       lines.push(`| ${metric.label} | ${cells.join(' | ')} | ${long.samples === 0 ? 'n/a' : formatIo(long.p95, metric.unit)} | ${long.coveragePct.toFixed(0)}% | ${long.source} |`)
     }
     lines.push('', 'Read/write rates are per second; await is milliseconds; utilization is percent. When several devices exist, the busiest device by current read+write is shown.')
+  }
+  if (result.guest !== null && result.guest !== undefined) {
+    const guestEntries = Object.entries(result.guest)
+    lines.push('', `## VPS CPU and memory${result.host.vps === null ? '' : ` (${result.host.vps})`}`, '')
+    lines.push('| Metric | ' + periods.map(day => `${day}d avg`).join(' | ') + ` | ${periods[periods.length - 1]}d min | Coverage |`)
+    lines.push('| --- | ' + periods.map(() => '---').join(' | ') + ' | --- | --- |')
+    for (const [, metric] of guestEntries) {
+      const long = metric.periods[longestKey]
+      const cells = periods.map(day => {
+        const period = metric.periods[String(day)]
+        return period.samples === 0 ? 'no data' : formatIo(period.avg, metric.unit)
+      })
+      lines.push(`| ${metric.label} | ${cells.join(' | ')} | ${long.samples === 0 ? 'n/a' : formatIo(long.min, metric.unit)} | ${long.coveragePct.toFixed(0)}% |`)
+    }
+    lines.push('', 'CPU usage is compared directly with guest memory: used percent comes from `libvirt.qemu.agent.mem.pusage` (or available/total), and available memory is the raw `libvirt.qemu.agent.mem.available` series.')
   }
   lines.push('', '## Detail', '')
   for (const key of ['cpu', 'memory', 'disk']) {

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1
+
+- Resolve a VPS to its KVM node with an exact item-key filter instead of a full-text search, avoiding 60-second scans on large estates.
+
+## 1.3.0
+
+- Per-VPS capacity uses `libvirt.qemu.agent.cpu.usage`, `mem.available`, `mem.total`, `mem.pusage`, `disk.pused`, and `disk.read/write`.
+- Compare CPU p95 against used and available guest memory; classify CPU-bound versus memory-bound guests.
+- Resolve the KVM node automatically when only `vps` is supplied.
+
 ## 1.2.0
 
 - Add disk read/write IOPS, await, utilization, queue depth, and optional throughput to `zabbix_capacity`.

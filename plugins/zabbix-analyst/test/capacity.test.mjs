@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 
-import { compareCapacity, discoverIo, renderCapacity } from '../lib/capacity.js'
+import { compareCapacity, discoverGuest, discoverIo, renderCapacity } from '../lib/capacity.js'
 import { ZabbixClient } from '../lib/client.js'
 import { resolveConfig } from '../lib/config.js'
 import { startMockZabbix } from './fixtures/mock-server.mjs'
@@ -72,4 +72,36 @@ test('discovers per-VPS libvirt read/write and disk usage', () => {
   assert.equal(io.metrics.writeBytes.item.itemid, '2')
   const automatic = discoverIo(items)
   assert.equal(automatic.target, 'kvm1')
+})
+
+test('per-VPS audit uses libvirt CPU, memory, disk, and read/write series', async () => {
+  const result = await compareCapacity(client, { host: 'web-01', vps: 'kvm999' })
+  assert.equal(result.metrics.cpu.label, 'VPS kvm999 CPU')
+  assert.equal(result.metrics.memory.label, 'VPS kvm999 RAM')
+  assert.equal(result.metrics.disk.label, 'VPS kvm999 disk')
+  assert.equal(result.io.readBytes.label, 'VPS kvm999 read')
+  assert.equal(result.guest.cpu.periods['90'].samples, 90)
+  assert.equal(result.guest.memAvailable.unit, 'size')
+  assert.equal(result.guest.memUsed.unit, 'percent')
+  const text = renderCapacity(result)
+  assert.match(text, /VPS CPU and memory \(kvm999\)/u)
+  assert.match(text, /memory available/u)
+  assert.ok(result.notes.some(note => note.includes('VPS kvm999')))
+})
+
+test('resolves the KVM node from a vps id when host is omitted', async () => {
+  const result = await compareCapacity(client, { vps: 'kvm999' })
+  assert.equal(result.host.host, 'web-01')
+  assert.equal(result.host.vps, 'kvm999')
+})
+
+test('guest discovery recognizes the exact libvirt keys', () => {
+  const guest = discoverGuest([
+    { key_: 'libvirt.qemu.agent.cpu.usage[kvm1]', lastvalue: '45', value_type: '0', itemid: '1' },
+    { key_: 'libvirt.qemu.agent.mem.available[kvm1]', lastvalue: '1024', value_type: '3', itemid: '2' },
+    { key_: 'libvirt.qemu.agent.mem.pusage[kvm1]', lastvalue: '50', value_type: '0', itemid: '3' },
+  ], 'kvm1')
+  assert.equal(guest.cpu.item.itemid, '1')
+  assert.equal(guest.memAvailable.item.itemid, '2')
+  assert.equal(guest.memUsed.item.itemid, '3')
 })

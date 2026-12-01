@@ -11,7 +11,7 @@ It never writes to Zabbix. Acknowledgement, maintenance creation, and trigger ch
 ## Use it
 
 - In a session, ask for an audit, a host investigation, or a report. The agent calls `zabbix_overview`, `zabbix_analyze`, `zabbix_host`, or `zabbix_history` and answers with scored findings.
-- For a VPS or server capacity review, call `zabbix_capacity` with `host` and optional `periods` (default 7, 30, 90). It compares CPU, RAM, the busiest filesystem, and disk read/write using trends first and history per window, and marks short or missing history instead of presenting it as complete. On a KVM node, pass `vps` to select one libvirt guest.
+- For a VPS or server capacity review, call `zabbix_capacity` with `host` and optional `periods` (default 7, 30, 90). It compares CPU, RAM, the busiest filesystem, and disk read/write using trends first and history per window, and marks short or missing history instead of presenting it as complete. On a KVM node, pass `vps` to select one libvirt guest; the node is resolved automatically when `host` is omitted. The guest comparison uses `libvirt.qemu.agent.cpu.usage`, `mem.available`/`mem.total`/`mem.pusage`, `disk.pused`, and `disk.read/write`.
 - For a self-contained investigation, the root agent can delegate to `zabbix_analyst`, which runs the **Zabbix analyst** preset.
 - For a durable file, `zabbix_report` writes the full Markdown report inside the session working directory.
 - From a terminal, `node bin/zbx.js analyze` or `report` runs the same engine without the Harness.
