@@ -23,7 +23,7 @@ export const inject = ['tools', 'workingDirectory']
 const packageDir = dirname(fileURLToPath(import.meta.url))
 
 /** Skill directories shipped with the bundle. */
-const SKILL_DIRS = ['zabbix-analysis', 'zabbix-objects', 'server-health']
+const SKILL_DIRS = ['zabbix-analysis', 'zabbix-objects', 'server-health', 'zabbix-metrics']
 
 /**
  * Parse the leading YAML frontmatter of a skill file.

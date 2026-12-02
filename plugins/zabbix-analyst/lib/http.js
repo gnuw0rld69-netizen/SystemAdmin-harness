@@ -44,6 +44,9 @@ export function postJson(url, body, options = {}) {
   const payload = Buffer.from(JSON.stringify(body), 'utf8')
   const requestImpl = secure ? httpsRequest : httpRequest
 
+  if (signal?.aborted) {
+    return Promise.reject(new ZabbixTransportError('Zabbix request was cancelled', { code: 'ABORTED' }))
+  }
   return new Promise((resolve, reject) => {
     let settled = false
     let timer
@@ -69,6 +72,11 @@ export function postJson(url, body, options = {}) {
       },
       ...secure && insecureTls ? { rejectUnauthorized: false } : {},
     }, (res) => {
+      if (signal?.aborted) {
+        req.destroy()
+        finish(reject, new ZabbixTransportError('Zabbix request was cancelled', { code: 'ABORTED' }))
+        return
+      }
       const chunks = []
       let bytes = 0
       res.on('data', (chunk) => {

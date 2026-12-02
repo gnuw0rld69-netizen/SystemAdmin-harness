@@ -5,14 +5,15 @@
  * inside the session working directory and refuses paths outside it.
  */
 
-import { access, mkdir, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, relative, resolve } from 'node:path'
+import { access, mkdir, realpath, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 import { ZabbixClient } from './client.js'
 import { assertConfigured, resolveConfig } from './config.js'
 import { EXTRA_READ_METHODS, READ_ONLY_METHOD_PATTERN } from './constants.js'
 import { analyze, capacityByHost, freshnessByHost, readQueue } from './analyze.js'
 import { compareCapacity, renderCapacity } from './capacity.js'
+import { catalogMetrics, readMetricHistory, renderMetricCatalog, renderMetricHistory } from './metrics.js'
 import {
   renderAnalysis,
   renderApiResult,
@@ -277,6 +278,7 @@ async function buildOverview(client, config, group, signal) {
   const affected = new Set()
   for (const problem of problems) for (const host of problem.hosts) affected.add(host.hostid)
 
+  const hostById = new Map(hosts.map(host => [host.hostid, host]))
   const groupStats = new Map()
   for (const host of hosts) {
     for (const hostGroup of host.hostgroups ?? []) {
@@ -286,13 +288,17 @@ async function buildOverview(client, config, group, signal) {
     }
   }
   for (const problem of problems) {
-    for (const host of problem.hosts) {
-      for (const hostGroup of host.hostgroups ?? []) {
+    for (const problemHost of problem.hosts) {
+      const host = hostById.get(problemHost.hostid)
+      for (const hostGroup of host?.hostgroups ?? []) {
         groupStats.get(hostGroup.groupid)?.problemHosts.add(host.hostid)
       }
     }
   }
-  const activeMaintenance = maintenanceRows.filter(row => Number(row.active_till) > now)
+  const candidateHostIds = new Set(hosts.map(host => host.hostid))
+  const activeMaintenance = maintenanceRows
+    .filter(row => Number(row.active_since) <= now && Number(row.active_till) > now)
+    .filter(window => (window.hosts ?? []).some(host => candidateHostIds.has(host.hostid)))
   const maintenanceHostIds = new Set()
   for (const window of activeMaintenance) for (const host of window.hosts ?? []) maintenanceHostIds.add(host.hostid)
   const staleProxies = proxies.filter(proxy => {
@@ -359,6 +365,9 @@ async function buildProblems(client, args, signal) {
     sortfield: ['eventid'],
     sortorder: 'DESC',
     limit: 1_000,
+    // Push the severity floor into the API so a 1,000-row page is not filled
+    // with lower-severity problems that would be filtered away locally.
+    severities: severityMin > 0 ? [severityMin, 5] : undefined,
     ...scopeFilter,
   }, { signal })
   let filtered = rows.filter(problem => Number(problem.severity) >= severityMin)
@@ -412,8 +421,9 @@ async function buildHost(client, args, signal) {
   try {
     const windows = await client.maintenance({ output: ['maintenanceid', 'active_till'], hostids: [hostRow.hostid] }, { signal })
     maintenance = windows.some(window => Number(window.active_till) > now)
-  } catch {
+  } catch (error) {
     // Maintenance visibility is optional; the host view stays useful without it.
+    if (error?.code === 'ABORTED' || error?.name === 'AbortError') throw error
   }
   const items = await client.items({
     output: ['itemid', 'hostid', 'key_', 'name', 'lastvalue', 'prevvalue', 'units', 'value_type', 'state', 'error', 'lastclock', 'delay'],
@@ -456,8 +466,9 @@ async function buildHost(client, args, signal) {
             points: stats.count,
           })
         }
-      } catch {
+      } catch (error) {
         // A single unavailable series must not fail the whole host view.
+        if (error?.code === 'ABORTED' || error?.name === 'AbortError') throw error
       }
     }
   }
@@ -553,7 +564,25 @@ export async function writeReportFile(cwd, requested, content, overwrite = false
     throw new Error('Report path must stay inside the session working directory')
   }
   if (!target.toLowerCase().endsWith('.md')) throw new Error('Report path must end with .md')
-  if (overwrite !== true) {
+  await mkdir(dirname(target), { recursive: true })
+  // Validate physical locations after directory creation: a workspace symlink
+  // must not move the write outside the approved directory.
+  const [realCwd, realParent] = await Promise.all([realpath(cwd), realpath(dirname(target))])
+  if (realParent !== realCwd && !realParent.startsWith(`${realCwd}${sep}`)) {
+    throw new Error('Report path must stay inside the session working directory')
+  }
+  let existingTarget
+  try {
+    existingTarget = await realpath(target)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  if (existingTarget !== undefined) {
+    if (existingTarget !== realParent && !existingTarget.startsWith(`${realParent}${sep}`)) {
+      throw new Error('Report path must stay inside the session working directory')
+    }
+    if (overwrite !== true) throw new Error(`Report already exists: ${target}. Pass overwrite=true to replace it.`)
+  } else if (overwrite !== true) {
     try {
       await access(target)
       throw new Error(`Report already exists: ${target}. Pass overwrite=true to replace it.`)
@@ -561,7 +590,6 @@ export async function writeReportFile(cwd, requested, content, overwrite = false
       if (error?.code !== 'ENOENT') throw error
     }
   }
-  await mkdir(dirname(target), { recursive: true })
   await writeFile(target, content, 'utf8')
   return { path: target, bytes: Buffer.byteLength(content, 'utf8') }
 }
@@ -657,6 +685,7 @@ export function createTools(options) {
           items: { type: 'integer' },
           description: 'Day windows to compare, for example [7, 30, 90]. Defaults to 7, 30, and 90.',
         },
+        source: { type: 'string', enum: ['auto', 'history', 'trend'], description: 'History source. auto prefers trends, then raw history.' },
       }, []),
       output: TEXT_OUTPUT,
       timeoutMs: 120_000,
@@ -667,9 +696,51 @@ export function createTools(options) {
           host: args.host,
           vps: args.vps,
           periods: args.periods,
+          source: args.source,
           signal: exec.signal,
         })
         return renderCapacity(result)
+      },
+    },
+    {
+      name: 'zabbix_metrics',
+      description: 'Discover every available metric on a server or KVM/VPS, grouped by CPU, memory, disk I/O, network traffic, filesystem, temperature, database, and other categories. Returns exact item ids and keys for zabbix_metric_history; use filters to avoid a large catalog.',
+      parameters: objectSchema({
+        host: { type: 'string', description: 'Host technical name; optional when vps is supplied.' },
+        vps: { type: 'string', description: 'Libvirt guest id; selects only that guest’s metrics and resolves its KVM node.' },
+        query: { type: 'string', description: 'Case-insensitive substring of item key or name.' },
+        category: { type: 'string', enum: ['cpu', 'memory', 'disk-io', 'network', 'filesystem', 'kvm', 'temperature', 'power', 'database', 'other'], description: 'Metric family to list.' },
+        limit: { type: 'integer', description: 'Maximum examples per category, 1-500. Default 100.' },
+        include_unsupported: { type: 'boolean', description: 'Include unsupported items with their state. Default false.' },
+      }),
+      output: TEXT_OUTPUT,
+      timeoutMs: 120_000,
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const { client } = clientFor(options.runtime)
+        return renderMetricCatalog(await catalogMetrics(client, {
+          ...args, includeUnsupported: args.include_unsupported, signal: exec.signal,
+        }))
+      },
+    },
+    {
+      name: 'zabbix_metric_history',
+      description: 'Read history or trends for any Zabbix metric by exact item id or key, including libvirt/KVM CPU, memory, disk read/write, network RX/TX, temperature, and custom metrics. Supports host/VPS checks, a 1-hour-to-1-year window, and auto/history/trend selection.',
+      parameters: objectSchema({
+        item_id: { type: 'string', description: 'Exact Zabbix item id; preferred when known.' },
+        item_key: { type: 'string', description: 'Exact item key, including parameters, for example libvirt.qemu.agent.disk.read[kvm234681].' },
+        host: { type: 'string', description: 'Restrict an item id/key to this host.' },
+        vps: { type: 'string', description: 'Require the item parameter to match this libvirt guest id.' },
+        window_hours: { type: 'integer', description: 'Lookback window, 1-8760 hours. Default 24.' },
+        limit: { type: 'integer', description: 'Raw rows to read, 1-50000. Default 5000; truncation is reported.' },
+        source: { type: 'string', enum: ['auto', 'history', 'trend'], description: 'auto tries trends then history for numeric metrics; default auto.' },
+      }),
+      output: TEXT_OUTPUT,
+      timeoutMs: 120_000,
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const { client } = clientFor(options.runtime)
+        return renderMetricHistory(await readMetricHistory(client, { ...args, signal: exec.signal }))
       },
     },
     {

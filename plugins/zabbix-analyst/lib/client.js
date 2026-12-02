@@ -45,6 +45,7 @@ export class ZabbixClient {
     this.apiCalls = 0
     this.methods = []
     this.auth = undefined
+    this.loginPromise = undefined
     this.versionCache = undefined
     this.secrets = [config.token, config.password].filter(value => typeof value === 'string' && value !== '')
   }
@@ -72,17 +73,26 @@ export class ZabbixClient {
    * @returns the session id.
    */
   async login(options = {}) {
-    const result = await this.#callOnce('user.login', {
-      username: this.config.username,
-      password: this.config.password,
-    }, options, false)
-    const session = typeof result === 'string' ? result : result?.sessionid
-    if (typeof session !== 'string' || session === '') {
-      throw new ZabbixProtocolError('Zabbix user.login returned no session id')
+    if (this.loginPromise !== undefined) return this.loginPromise
+    const pending = (async () => {
+      const result = await this.#callOnce('user.login', {
+        username: this.config.username,
+        password: this.config.password,
+      }, options, false)
+      const session = typeof result === 'string' ? result : result?.sessionid
+      if (typeof session !== 'string' || session === '') {
+        throw new ZabbixProtocolError('Zabbix user.login returned no session id')
+      }
+      this.auth = session
+      this.secrets.push(session)
+      return session
+    })()
+    this.loginPromise = pending
+    try {
+      return await pending
+    } finally {
+      if (this.loginPromise === pending) this.loginPromise = undefined
     }
-    this.auth = session
-    this.secrets.push(session)
-    return session
   }
 
   /**

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.0
+
+- Add universal metric catalog (`zabbix_metrics`) and history reader (`zabbix_metric_history`) for any item, including KVM/VPS, Prometheus, network, storage, and custom metrics.
+- Add network RX/TX traffic to capacity reports for libvirt guests.
+- Add guest vCPU count, memory total/used bytes, disk size/used bytes, and agent/domain status to the VPS capacity view.
+- Fix capacity fallback in VPS mode so node metrics are never silently substituted for missing guest metrics.
+- Fix ratio join direction and fallback so used/total and available/total series are computed correctly and history fallback works when trends are sparse.
+- Fix sparse-window coverage: two samples at the edges no longer report 100% coverage.
+- Fix cancellation propagation through all collectors; pre-aborted signals no longer create new requests.
+- Fix concurrent user-login deduplication so parallel calls share one session.
+- Fix report path containment to reject symlinked escapes outside the workspace.
+- Fix problem severity filtering to push the floor into the API instead of filtering after a 1,000-row cap.
+- Fix overview group problem counts by joining problem hosts against the host inventory.
+- Fix scoped maintenance to require active_since <= now < active_till and intersect with the scope.
+- Add the `zabbix-metrics` skill and CLI commands `metrics` and `metric-history`.
+
 ## 1.3.1
 
 - Resolve a VPS to its KVM node with an exact item-key filter instead of a full-text search, avoiding 60-second scans on large estates.

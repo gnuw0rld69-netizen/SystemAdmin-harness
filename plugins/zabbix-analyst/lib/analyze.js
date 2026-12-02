@@ -66,11 +66,13 @@ const CAPACITY_SEARCHES = [
  * @returns queue count, oldest delayed check, and the data source.
  */
 export async function readQueue(client, signal) {
+  if (signal?.aborted) throw signal.reason ?? new Error('Zabbix request cancelled')
   try {
     const rows = await client.queue({ output: ['itemid', 'nextcheck'], limit: 1_000 }, { signal })
     const oldest = rows.length === 0 ? 0 : Math.min(...rows.map(row => Number(row.nextcheck) || 0))
     return { count: rows.length, oldest, source: 'queue.get' }
   } catch (error) {
+    if (signal?.aborted || error?.code === 'ABORTED' || error?.name === 'AbortError') throw error
     const items = await client.items({
       output: ['itemid', 'key_', 'lastvalue', 'lastclock'],
       search: { key_: 'zabbix[queue]' },
@@ -100,6 +102,7 @@ async function safeCollect(warnings, label, fn) {
   try {
     return await fn()
   } catch (error) {
+    if (error?.code === 'ABORTED' || error?.name === 'AbortError') throw error
     warnings.push(`${label}: ${errorMessage(error)}`)
     return null
   }
@@ -203,7 +206,7 @@ export function capacityByHost(items) {
   const forHost = (hostid) => {
     let entry = hosts.get(hostid)
     if (entry === undefined) {
-      entry = { cpu: null, memory: null, swap: null, load: null, uptime: null, ping: null, disks: [], inodes: [], interfaceErrors: [], memoryAvailable: null, memoryTotal: null, swapFree: null, swapTotal: null, diskTotals: new Map() }
+      entry = { cpu: null, memory: null, swap: null, load: null, uptime: null, ping: null, disks: [], inodes: [], interfaceErrors: [], memoryAvailable: null, memoryTotal: null, swapFree: null, swapTotal: null, diskTotals: new Map(), diskAvailable: new Map() }
       hosts.set(hostid, entry)
     }
     return entry
@@ -247,9 +250,7 @@ export function capacityByHost(items) {
     } else if (root === 'node.metrics.fs.mountpoints.available') {
       const mount = params[0] ?? '?'
       const total = entry.diskTotals.get(mount)
-      if (Number.isFinite(total) && total > 0) {
-        entry.disks.push({ mount, value: 100 * (1 - current / total), key, itemid: item.itemid, source: 'computed' })
-      }
+      entry.diskAvailable.set(mount, { value: current, key, itemid: item.itemid })
     } else if (root === 'system.swap.size' && (params[1]?.toLowerCase() === 'pused' || params[1]?.toLowerCase() === 'pfree')) {
       entry.swap = { value: params[1].toLowerCase() === 'pfree' ? 100 - current : current, key, itemid: item.itemid }
     } else if (root === 'system.cpu.load' && params[0]?.toLowerCase() === 'percpu') {
@@ -281,6 +282,12 @@ export function capacityByHost(items) {
     }
   }
   for (const entry of hosts.values()) {
+    for (const [mount, available] of entry.diskAvailable) {
+      const total = entry.diskTotals.get(mount)
+      if (Number.isFinite(total) && total > 0) {
+        entry.disks.push({ mount, value: 100 * (1 - available.value / total), key: `${available.key} / total`, itemid: undefined, source: 'computed' })
+      }
+    }
     if (entry.memory === null && Number.isFinite(entry.memoryAvailable) && Number.isFinite(entry.memoryTotal) && entry.memoryTotal > 0) {
       entry.memory = { value: clamp(100 * (1 - entry.memoryAvailable / entry.memoryTotal), 0, 100), key: 'memory available/total', itemid: undefined }
     }
@@ -385,8 +392,8 @@ export function normalizeOptions(options = {}) {
   return {
     scope,
     target: typeof options.target === 'string' ? options.target.trim() : '',
-    windowDays: clamp(Number(options.windowDays) || 7, 1, 90),
-    severityMin: clamp(Number(options.severityMin) || 2, 0, 5),
+    windowDays: clamp(Number(options.windowDays ?? options.window_days ?? 7), 1, 90),
+    severityMin: clamp(Number(options.severityMin ?? options.severity_min ?? 2), 0, 5),
     detail: options.detail === 'full' ? 'full' : 'summary',
     host: typeof options.host === 'string' ? options.host.trim() : '',
   }
@@ -461,7 +468,7 @@ async function collect(client, scope, options, config, signal) {
     }, { signal })),
   ])
 
-  let problems = problemsRaw ?? []
+  let problems = (problemsRaw ?? []).filter(problem => Number(problem.severity) >= options.severityMin)
   problems.sort((a, b) => Number(b.severity) - Number(a.severity) || Number(b.clock) - Number(a.clock))
   if (problems.length > 1_000) {
     truncated.push(`problems limited to 1000 of ${problems.length}`)
@@ -525,10 +532,11 @@ async function collect(client, scope, options, config, signal) {
   }, { signal }))
   const errorTriggers = errorTriggersRaw ?? []
 
-  const activeMaintenance = (maintenanceRows ?? []).filter(row => Number(row.active_till) > now)
+  const scopeHostIds = new Set(hostIds)
+  const activeMaintenance = (maintenanceRows ?? []).filter(row => Number(row.active_since) <= now && Number(row.active_till) > now)
   const maintenanceHostIds = new Set()
   for (const window of activeMaintenance) {
-    for (const host of window.hosts ?? []) maintenanceHostIds.add(host.hostid)
+    for (const host of window.hosts ?? []) if (scopeHostIds.has(host.hostid)) maintenanceHostIds.add(host.hostid)
   }
 
   const failedAlerts = (alertRows ?? []).filter(row => String(row.status) === '2' || String(row.status) === '1')
@@ -591,7 +599,9 @@ async function forecastDisks(client, data, signal, warnings) {
   const candidates = []
   for (const capacity of data.capacity.values()) {
     for (const disk of capacity.disks) {
-      if (disk.value >= 75 && disk.value < 100 && disk.itemid !== undefined) candidates.push(disk)
+      const percentKey = String(disk.key ?? '')
+      const percentSource = /(?:pused|pcpu)/u.test(percentKey)
+      if (disk.value >= 75 && disk.value < 100 && disk.itemid !== undefined && percentSource && disk.units !== 'B') candidates.push(disk)
     }
   }
   candidates.sort((a, b) => b.value - a.value)
@@ -990,7 +1000,7 @@ function coverageFindings(data) {
   const unmonitored = data.hosts.filter(host => String(host.status) !== '0')
   const noTemplates = monitored.filter(host => (host.parentTemplates ?? []).length === 0)
   // A truncated item sample must not report hosts it never reached as empty.
-  const noItems = monitored.filter(host => data.freshness.has(host.hostid) && data.freshness.get(host.hostid).count === 0)
+  const noItems = monitored.filter(host => (data.freshness.get(host.hostid)?.count ?? 0) === 0)
   if (unmonitored.length > 0) {
     findings.push(makeFinding({
       id: 'coverage.unmonitored',
@@ -1127,6 +1137,20 @@ function coverageFindings(data) {
  */
 function capacityFindings(data) {
   const findings = []
+  if (!data.available.capacity) {
+    findings.push(makeFinding({
+      id: 'capacity.unavailable', category: 'capacity', severity: 'high',
+      title: 'Capacity data could not be read',
+      detail: 'CPU, memory, disk, and I/O metrics are unavailable; the capacity score is unknown rather than healthy.',
+      evidence: ['All capacity item searches failed; see data-quality warnings.'], scoreImpact: 25,
+      action: {
+        key: 'capacity.unavailable', title: 'Restore capacity metric reads',
+        why: 'An empty result can mean missing permissions or API failure, not healthy capacity.',
+        steps: ['Check item.get permissions and API/database errors.', 'Verify the selected host group contains capacity metrics.', 'Re-run the audit and confirm capacity items are returned.'],
+        verification: 'At least one supported CPU, memory, or disk item is returned for the scope.',
+      },
+    }))
+  }
   const hostsById = new Map(data.hosts.map(host => [host.hostid, host]))
   const diskCritical = []
   const diskWarning = []

@@ -11,11 +11,9 @@ import {
   clamp,
   itemKeyParams,
   itemKeyRoot,
-  linearFit,
-  mean,
-  percentile,
   timestamp,
 } from './util.js'
+import { readRatioWindows, readSingleWindows } from './series.js'
 
 /** Default comparison windows in days. */
 export const DEFAULT_PERIODS = [7, 30, 90]
@@ -47,14 +45,15 @@ function numeric(value) {
 function pickCpu(items, vps = '') {
   if (vps !== '') {
     const guest = items.find(item => itemKeyRoot(item.key_) === 'libvirt.qemu.agent.cpu.usage' && itemKeyParams(item.key_)[0] === vps)
-    if (guest !== undefined) return { kind: 'item', item: guest, label: `VPS ${vps} CPU`, transform: value => clamp(value, 0, 100) }
+    if (guest !== undefined) return { kind: 'item', item: guest, label: `VPS ${vps} CPU`, transform: value => clamp(value, 0, 100), swapExtrema: false }
+    return null
   }
   const exact = items.find(item => item.key_ === 'system.cpu.util')
   if (exact !== undefined) return { kind: 'item', item: exact, label: 'CPU', transform: value => clamp(value, 0, 100) }
   const node = items.find(item => item.key_ === 'node.metrics.pcpu.util')
   if (node !== undefined) return { kind: 'item', item: node, label: 'CPU', transform: value => clamp(value, 0, 100) }
   const idle = items.find(item => itemKeyRoot(item.key_) === 'system.cpu.util' && itemKeyParams(item.key_)[1]?.toLowerCase() === 'idle')
-  if (idle !== undefined) return { kind: 'item', item: idle, label: 'CPU', transform: value => clamp(100 - value, 0, 100) }
+  if (idle !== undefined) return { kind: 'item', item: idle, label: 'CPU', transform: value => clamp(100 - value, 0, 100), swapExtrema: true }
   return null
 }
 
@@ -72,6 +71,7 @@ function pickMemory(items, vps = '') {
     if (guestAvailable !== undefined && guestTotal !== undefined) {
       return { kind: 'ratio', available: guestAvailable, total: guestTotal, label: `VPS ${vps} RAM` }
     }
+    return null
   }
   const utilization = items.find(item => itemKeyRoot(item.key_) === 'vm.memory.utilization')
   if (utilization !== undefined) return { kind: 'item', item: utilization, label: 'RAM', transform: value => clamp(value, 0, 100) }
@@ -107,6 +107,7 @@ function pickDisk(items, vps = '') {
         transform: value => clamp(value, 0, 100),
       }
     }
+    return null
   }
   const candidates = []
   for (const item of items) {
@@ -136,7 +137,7 @@ function pickDisk(items, vps = '') {
     for (const [mount, pair] of byMount) {
       if (pair.used === undefined || pair.total === undefined) continue
       const last = numeric(pair.used.lastvalue) !== null && numeric(pair.total.lastvalue) !== null && numeric(pair.total.lastvalue) > 0
-        ? 100 * (1 - (numeric(pair.used.lastvalue) / numeric(pair.total.lastvalue)))
+        ? 100 * (numeric(pair.used.lastvalue) / numeric(pair.total.lastvalue))
         : -1
       candidates.push({ kind: 'ratio-used', used: pair.used, total: pair.total, label: `Disk ${mount}`, mount, last })
     }
@@ -315,164 +316,34 @@ export function discoverGuest(items, vps) {
     : memAvailable !== undefined && memTotal !== undefined
       ? { label: `VPS ${vps} memory used`, kind: 'ratio', available: memAvailable, total: memTotal, unit: 'percent' }
       : null
+  const numericGuest = (root, label, unit) => {
+    const item = pick(root)
+    return item === undefined ? null : { label, item, unit, transform: value => Math.max(0, value) }
+  }
+  const bytesDescriptor = (root, label) => {
+    const item = pick(root)
+    if (item === undefined) return null
+    const value = Number(item.lastvalue)
+    return { label, key: item.key_, value: Number.isFinite(value) ? value : null, unit: 'size', item }
+  }
+  const countDescriptor = (root, label) => {
+    const item = pick(root)
+    if (item === undefined) return null
+    const value = Number(item.lastvalue)
+    return { label, key: item.key_, value: Number.isFinite(value) ? value : null, unit: 'number', item }
+  }
   return {
     cpu: cpu === undefined ? null : { label: `VPS ${vps} CPU`, item: cpu, unit: 'percent', transform: value => clamp(value, 0, 100) },
     memAvailable: memAvailable === undefined ? null : { label: `VPS ${vps} memory available`, item: memAvailable, unit: 'size', transform: value => Math.max(0, value) },
     memUsed,
-  }
-}
-
-/**
- * Read one window from trends, then history.
- * @param client - Zabbix client.
- * @param metric - descriptor from `discoverMetrics`.
- * @param days - window length.
- * @param signal - cancellation.
- * @returns period statistics.
- */
-async function readWindow(client, metric, days, signal) {
-  const now = Math.floor(Date.now() / 1_000)
-  const timeFrom = now - days * 86_400
-  const requestedHours = days * 24
-  if (metric.kind === 'item') {
-    const item = metric.item
-    const trends = await client.trends({
-      itemids: [item.itemid],
-      time_from: timeFrom,
-      time_till: now,
-      output: ['itemid', 'clock', 'value_avg', 'value_min', 'value_max'],
-      limit: 5_000,
-    }, { signal })
-    if (trends.length >= 2) {
-      const points = trends
-        .map(row => ({
-          clock: Number(row.clock),
-          avg: metric.transform(Number(row.value_avg)),
-          max: metric.transform(Number(row.value_max)),
-          min: metric.transform(Number(row.value_min)),
-        }))
-        .filter(point => Number.isFinite(point.clock) && Number.isFinite(point.avg))
-        .sort((a, b) => a.clock - b.clock)
-      return summarize(points, 'trend', requestedHours, item)
-    }
-    const history = await client.history({
-      itemids: [item.itemid],
-      history: Number(item.value_type),
-      time_from: timeFrom,
-      time_till: now,
-      sortfield: ['clock'],
-      sortorder: 'DESC',
-      limit: 5_000,
-    }, { signal })
-    const points = history
-      .map(row => {
-        const value = metric.transform(Number(row.value))
-        return { clock: Number(row.clock), avg: value, max: value, min: value }
-      })
-      .filter(point => Number.isFinite(point.clock) && Number.isFinite(point.avg))
-      .sort((a, b) => a.clock - b.clock)
-    return summarize(points, 'history', requestedHours, item)
-  }
-
-  const first = metric.kind === 'ratio' ? metric.available : metric.used
-  const second = metric.kind === 'ratio' ? metric.total : metric.total
-  const trends = await client.trends({
-    itemids: [first.itemid, second.itemid],
-    time_from: timeFrom,
-    time_till: now,
-    output: ['itemid', 'clock', 'value_avg', 'value_min', 'value_max'],
-    limit: 10_000,
-  }, { signal })
-  if (trends.length >= 2) {
-    const byClock = new Map()
-    for (const row of trends) {
-      const entry = byClock.get(row.clock) ?? {}
-      entry[row.itemid] = row
-      byClock.set(row.clock, entry)
-    }
-    const points = []
-    for (const [clock, entry] of byClock) {
-      const a = entry[first.itemid]
-      const b = entry[second.itemid]
-      if (a === undefined || b === undefined) continue
-      const totalAvg = Number(b.value_avg)
-      if (!(totalAvg > 0)) continue
-      points.push({
-        clock: Number(clock),
-        avg: clamp(100 * (1 - Number(a.value_avg) / totalAvg), 0, 100),
-        max: clamp(100 * (1 - Number(a.value_min) / Math.max(Number(b.value_max), 1)), 0, 100),
-        min: clamp(100 * (1 - Number(a.value_max) / Math.max(Number(b.value_min), 1)), 0, 100),
-      })
-    }
-    points.sort((x, y) => x.clock - y.clock)
-    return summarize(points, 'trend', requestedHours, first)
-  }
-  const history = await Promise.all([
-    client.history({ itemids: [first.itemid], history: Number(first.value_type), time_from: timeFrom, time_till: now, sortfield: ['clock'], sortorder: 'DESC', limit: 5_000 }, { signal }),
-    client.history({ itemids: [second.itemid], history: Number(second.value_type), time_from: timeFrom, time_till: now, sortfield: ['clock'], sortorder: 'DESC', limit: 5_000 }, { signal }),
-  ])
-  const byClock = new Map()
-  for (const [index, rows] of history.entries()) {
-    for (const row of rows) {
-      const entry = byClock.get(row.clock) ?? {}
-      entry[index === 0 ? 'first' : 'second'] = Number(row.value)
-      byClock.set(row.clock, entry)
-    }
-  }
-  const points = []
-  for (const [clock, entry] of byClock) {
-    if (!(entry.second > 0)) continue
-    const value = clamp(100 * (1 - entry.first / entry.second), 0, 100)
-    points.push({ clock: Number(clock), avg: value, max: value, min: value })
-  }
-  points.sort((x, y) => x.clock - y.clock)
-  return summarize(points, 'history', requestedHours, first)
-}
-
-/**
- * Summarize period points.
- * @param points - chronological points with avg/min/max.
- * @param source - `trend` or `history`.
- * @param requestedHours - requested window length.
- * @param item - source item for the report.
- * @returns period statistics.
- */
-function summarize(points, source, requestedHours, item) {
-  if (points.length === 0) {
-    return {
-      source: 'none',
-      samples: 0,
-      coveragePct: 0,
-      avg: null,
-      min: null,
-      max: null,
-      p95: null,
-      last: null,
-      from: null,
-      to: null,
-      item: item?.key_ ?? '',
-      slopePerDay: null,
-      daysToFull: null,
-    }
-  }
-  const averages = points.map(point => point.avg)
-  const maxes = points.map(point => point.max)
-  const spanHours = (points[points.length - 1].clock - points[0].clock) / 3_600
-  const fit = linearFit(points.map(point => ({ x: point.clock, y: point.avg })))
-  return {
-    source,
-    samples: points.length,
-    coveragePct: clamp((spanHours / requestedHours) * 100, 0, 100),
-    avg: mean(averages),
-    min: Math.min(...points.map(point => point.min)),
-    max: Math.max(...maxes),
-    p95: percentile(maxes, 0.95),
-    last: averages[averages.length - 1],
-    from: points[0].clock,
-    to: points[points.length - 1].clock,
-    item: item?.key_ ?? '',
-    slopePerDay: fit.slopePerDay,
-    daysToFull: fit.slopePerDay > 0.01 ? (100 - averages[averages.length - 1]) / fit.slopePerDay : null,
+    vcpus: countDescriptor('libvirt.qemu.agent.cpu.vcpus', `VPS ${vps} vCPU raw count`),
+    memUsedBytes: bytesDescriptor('libvirt.qemu.agent.mem.usage', `VPS ${vps} memory used bytes`),
+    memTotalBytes: bytesDescriptor('libvirt.qemu.agent.mem.total', `VPS ${vps} memory total bytes`),
+    diskUsedBytes: bytesDescriptor('libvirt.qemu.agent.disk.used', `VPS ${vps} disk used bytes`),
+    diskSizeBytes: bytesDescriptor('libvirt.qemu.agent.disk.size', `VPS ${vps} disk size bytes`),
+    status: countDescriptor('libvirt.qemu.agent.status', `VPS ${vps} agent status`),
+    osName: pick('libvirt.qemu.os.name')?.lastvalue ?? null,
+    domainStatus: pick('libvirt.kvm.domain.status')?.lastvalue ?? null,
   }
 }
 
@@ -488,6 +359,42 @@ function direction(newer, older) {
   if (delta > 5) return 'rising'
   if (delta < -5) return 'falling'
   return 'stable'
+}
+
+/**
+ * Select network receive/transmit counters for a VPS or the busiest guest.
+ * @param items - all host items.
+ * @param options - optional VPS id.
+ * @returns network descriptor or null.
+ */
+export function discoverNetwork(items, options = {}) {
+  const vps = options.vps ?? ''
+  const pairs = new Map()
+  for (const item of items) {
+    const root = itemKeyRoot(item.key_)
+    if (root !== 'libvirt.qemu.agent.bits.rx' && root !== 'libvirt.qemu.agent.bits.tx') continue
+    const raw = itemKeyParams(item.key_)[0]
+    if (raw === undefined) continue
+    const guest = raw.split('.')[0]
+    if (vps !== '' && guest !== vps) continue
+    const pair = pairs.get(raw) ?? { guest, target: raw }
+    if (root.endsWith('.rx')) pair.rx = item
+    else pair.tx = item
+    pairs.set(raw, pair)
+  }
+  const complete = [...pairs.values()].filter(pair => pair.rx !== undefined || pair.tx !== undefined)
+  if (complete.length === 0) return null
+  complete.sort((a, b) => ((Number(b.rx?.lastvalue) || 0) + (Number(b.tx?.lastvalue) || 0))
+    - ((Number(a.rx?.lastvalue) || 0) + (Number(a.tx?.lastvalue) || 0)))
+  const best = complete[0]
+  return {
+    target: best.target,
+    guest: best.guest,
+    metrics: {
+      rx: { label: `Network RX ${best.target}`, item: best.rx, unit: 'bytes', transform: value => Math.max(0, value) },
+      tx: { label: `Network TX ${best.target}`, item: best.tx, unit: 'bytes', transform: value => Math.max(0, value) },
+    },
+  }
 }
 
 /**
@@ -591,9 +498,79 @@ function interpretations(metrics, io = {}, guest = {}) {
 }
 
 /**
- * Compare CPU, RAM, and disk usage over several windows for one host.
+ * Resolve a host or VPS to one unambiguous host and its complete item catalog.
  * @param client - Zabbix client.
- * @param options - host, periods, and caller cancellation.
+ * @param options - host name, VPS id, cancellation, and item cap.
+ * @returns host, items, and whether the item cap was reached.
+ */
+export async function resolveCapacityTarget(client, options = {}) {
+  const signal = options.signal
+  const hostName = String(options.host ?? '').trim()
+  const vps = typeof options.vps === 'string' ? options.vps.trim() : ''
+  if (hostName === '' && vps === '') throw new Error('host or vps is required')
+  let host
+  if (hostName === '') {
+    const keys = [
+      'cpu.usage', 'cpu.vcpus', 'mem.available', 'mem.total', 'mem.usage', 'mem.pusage',
+      'disk.read', 'disk.write', 'disk.used', 'disk.size', 'disk.pused', 'status',
+    ].map(suffix => `libvirt.qemu.agent.${suffix}[${vps}]`)
+    const found = await client.items({ output: ['hostid', 'key_'], filter: { key_: keys }, limit: 100 }, { signal })
+    const hostIds = [...new Set(found.map(item => String(item.hostid)))]
+    if (hostIds.length === 0) throw new Error(`VPS not found: ${vps}`)
+    if (hostIds.length > 1) throw new Error(`VPS id ${vps} exists on multiple hosts; pass host explicitly`)
+    const hosts = await client.hosts({
+      output: ['hostid', 'host', 'name', 'status'], selectHostGroups: ['groupid', 'name'], hostids: hostIds,
+    }, { signal })
+    host = hosts[0]
+  } else {
+    let hosts = await client.hosts({
+      output: ['hostid', 'host', 'name', 'status'], selectHostGroups: ['groupid', 'name'], filter: { host: [hostName] },
+    }, { signal })
+    if (hosts.length === 0) {
+      hosts = await client.hosts({
+        output: ['hostid', 'host', 'name', 'status'], selectHostGroups: ['groupid', 'name'], search: { host: hostName }, limit: 20,
+      }, { signal })
+    }
+    if (hosts.length === 0) throw new Error(`Host not found: ${hostName}`)
+    const exact = hosts.filter(candidate => candidate.host.toLowerCase() === hostName.toLowerCase())
+    if (exact.length === 1) host = exact[0]
+    else if (exact.length === 0 && hosts.length === 1) host = hosts[0]
+    else throw new Error(`Host name is ambiguous: ${hostName} matches ${hosts.map(row => row.host).join(', ')}`)
+  }
+  if (host === undefined) throw new Error(`Target host could not be resolved: ${hostName || vps}`)
+  const itemLimit = options.itemLimit ?? 10_000
+  const items = await client.items({
+    output: ['itemid', 'hostid', 'key_', 'name', 'lastvalue', 'units', 'value_type', 'state', 'error', 'lastclock', 'delay'],
+    hostids: [host.hostid], monitored: true, sortfield: ['key_'], sortorder: 'ASC', limit: itemLimit,
+  }, { signal })
+  return { host, items, itemsTruncated: items.length >= itemLimit }
+}
+
+/**
+ * Resolve promises with bounded concurrency.
+ * @param entries - input values.
+ * @param limit - maximum active workers.
+ * @param fn - async mapper.
+ * @returns mapped values in input order.
+ */
+async function mapConcurrent(entries, limit, fn) {
+  const results = new Array(entries.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, entries.length) }, async () => {
+    while (next < entries.length) {
+      const index = next
+      next += 1
+      results[index] = await fn(entries[index], index)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+/**
+ * Compare all supported host or VPS metrics over several windows.
+ * @param client - Zabbix client.
+ * @param options - host, periods, VPS id, series source, and cancellation.
  * @returns comparison model.
  */
 export async function compareCapacity(client, options = {}) {
@@ -602,112 +579,80 @@ export async function compareCapacity(client, options = {}) {
     .map(value => clamp(Number(value) || 7, 1, 365))
     .filter((value, index, all) => all.indexOf(value) === index)
     .sort((a, b) => a - b)
-  const hostName = String(options.host ?? '').trim()
   const vps = typeof options.vps === 'string' ? options.vps.trim() : ''
-  if (hostName === '' && vps === '') throw new Error('host or vps is required')
-  let hosts
-  if (hostName === '') {
-    let found = await client.items({
-      output: ['hostid'],
-      filter: { key_: [`libvirt.qemu.agent.cpu.usage[${vps}]`] },
-      limit: 1,
-    }, { signal })
-    if (found.length === 0) {
-      found = await client.items({
-        output: ['hostid'],
-        filter: { key_: [`libvirt.qemu.agent.disk.read[${vps}]`] },
-        limit: 1,
-      }, { signal })
+  const target = await resolveCapacityTarget(client, { ...options, vps, signal })
+  const { host, items } = target
+  const now = Math.floor(Date.now() / 1_000)
+  const seriesCache = new Map()
+  const readWindows = (metric) => {
+    if (metric.kind === 'item' && metric.item === undefined) return Promise.resolve(null)
+    if (metric.kind === 'ratio' && (metric.available === undefined || metric.total === undefined)) return Promise.resolve(null)
+    if (metric.kind === 'ratio-used' && (metric.used === undefined || metric.total === undefined)) return Promise.resolve(null)
+    const cacheKey = metric.kind === 'item'
+      ? `${metric.item.itemid}:${metric.swapExtrema === true}:${metric.transform?.toString() ?? 'identity'}`
+      : `${metric.kind}:${metric.kind === 'ratio-used' ? metric.used.itemid : metric.available.itemid}:${metric.total.itemid}`
+    let pending = seriesCache.get(cacheKey)
+    if (pending === undefined) {
+      pending = metric.kind === 'item'
+        ? readSingleWindows(client, metric.item, periods, {
+          now, signal, source: options.source, transform: metric.transform, swapExtrema: metric.swapExtrema,
+        })
+        : readRatioWindows(client, metric, periods, { now, signal, source: options.source })
+      seriesCache.set(cacheKey, pending)
     }
-    if (found.length === 0) throw new Error(`VPS not found: ${vps}`)
-    hosts = await client.hosts({
-      output: ['hostid', 'host', 'name', 'status'],
-      selectHostGroups: ['groupid', 'name'],
-      hostids: [found[0].hostid],
-    }, { signal })
-  } else {
-    hosts = await client.hosts({
-      output: ['hostid', 'host', 'name', 'status'],
-      selectHostGroups: ['groupid', 'name'],
-      filter: { host: [hostName] },
-    }, { signal })
-    if (hosts.length === 0) {
-      hosts = await client.hosts({
-        output: ['hostid', 'host', 'name', 'status'],
-        selectHostGroups: ['groupid', 'name'],
-        search: { host: hostName },
-        limit: 20,
-      }, { signal })
+    return pending
+  }
+  const buildMetric = async (metric, extra = {}) => {
+    const descriptor = metric.kind === undefined && metric.item !== undefined
+      ? { ...metric, kind: 'item' }
+      : metric
+    const periodsForMetric = await readWindows(descriptor)
+    if (periodsForMetric === null) return null
+    return {
+      ...extra,
+      key: descriptor.kind === 'item' ? descriptor.item.key_ : `${descriptor.kind === 'ratio-used' ? descriptor.used.key_ : descriptor.available.key_} / ${descriptor.total.key_}`,
+      periods: periodsForMetric,
     }
   }
-  if (hosts.length === 0) throw new Error(`Host not found: ${hostName}`)
-  const host = hosts.find(candidate => candidate.host.toLowerCase() === hostName.toLowerCase()) ?? hosts[0]
-  const items = await client.items({
-    output: ['itemid', 'hostid', 'key_', 'name', 'lastvalue', 'units', 'value_type', 'state', 'lastclock', 'delay'],
-    hostids: [host.hostid],
-    monitored: true,
-    limit: 5_000,
-  }, { signal })
+
   const discovered = discoverMetrics(items, { vps })
-  const metrics = {}
-  for (const [key, metric] of Object.entries(discovered)) {
-    if (metric === null) {
-      metrics[key] = null
-      continue
-    }
-    const windows = {}
-    for (const days of periods) {
-      windows[String(days)] = await readWindow(client, metric, days, signal)
-    }
-    metrics[key] = {
-      label: metric.label,
-      mount: metric.mount,
-      key: metric.kind === 'item' ? metric.item.key_ : `${metric.available.key_} / ${metric.total.key_}`,
-      periods: windows,
-    }
-  }
+  const metricValues = await mapConcurrent(Object.entries(discovered), 4, async ([key, metric]) => [
+    key,
+    metric === null ? null : await buildMetric(metric, { label: metric.label, mount: metric.mount }),
+  ])
+  const metrics = Object.fromEntries(metricValues)
+
   const io = discoverIo(items, { vps })
-  const ioMetrics = {}
-  if (io !== null) {
-    for (const [key, definition] of Object.entries(io.metrics)) {
-      if (definition.item === undefined) continue
-      const windows = {}
-      for (const days of periods) {
-        windows[String(days)] = await readWindow(client, { kind: 'item', item: definition.item, transform: value => value }, days, signal)
-      }
-      ioMetrics[key] = {
-        label: definition.label,
-        key: definition.item.key_,
-        unit: definition.unit,
-        periods: windows,
-      }
-    }
-  }
+  const ioValues = io === null ? [] : await mapConcurrent(Object.entries(io.metrics), 4, async ([key, definition]) => [
+    key,
+    definition.item === undefined ? null : await buildMetric({ kind: 'item', item: definition.item, transform: value => Math.max(0, value) }, {
+      label: definition.label, unit: definition.unit,
+    }),
+  ])
+  const ioMetrics = Object.fromEntries(ioValues.filter(([, value]) => value !== null))
+
   const guestDefinition = discoverGuest(items, vps)
-  const guest = {}
-  if (guestDefinition !== null) {
-    for (const [key, definition] of Object.entries(guestDefinition)) {
-      if (definition === null) continue
-      const windows = {}
-      for (const days of periods) {
-        windows[String(days)] = definition.kind === 'ratio'
-          ? await readWindow(client, definition, days, signal)
-          : await readWindow(client, { kind: 'item', item: definition.item, transform: definition.transform }, days, signal)
-      }
-      guest[key] = {
-        label: definition.label,
-        key: definition.kind === 'ratio' ? `${definition.available.key_} / ${definition.total.key_}` : definition.item.key_,
-        unit: definition.unit,
-        periods: windows,
-      }
-    }
-  }
-  return {
-    generatedAt: Math.floor(Date.now() / 1_000),
+  const guestValues = guestDefinition === null ? [] : await mapConcurrent(Object.entries(guestDefinition), 4, async ([key, definition]) => {
+    if (definition === null || definition === undefined || definition.item === undefined && definition.kind !== 'ratio') return [key, null]
+    if (definition.value !== undefined) return [key, definition]
+    return [key, await buildMetric(definition, { label: definition.label, unit: definition.unit })]
+  })
+  const guest = Object.fromEntries(guestValues.filter(([, value]) => value !== null))
+
+  const network = discoverNetwork(items, { vps })
+  const networkValues = network === null ? [] : await mapConcurrent(Object.entries(network.metrics), 2, async ([key, definition]) => [
+    key,
+    definition.item === undefined ? null : await buildMetric({ kind: 'item', item: definition.item, transform: definition.transform }, {
+      label: definition.label, unit: definition.unit,
+    }),
+  ])
+  const networkMetrics = Object.fromEntries(networkValues.filter(([, value]) => value !== null))
+
+  const guestInfo = guestDefinition === null ? null : { osName: guestDefinition.osName, domainStatus: guestDefinition.domainStatus }
+  const result = {
+    generatedAt: now,
     host: {
-      host: host.host,
-      name: host.name,
-      vps: vps === '' ? null : vps,
+      host: host.host, name: host.name, vps: vps === '' ? null : vps,
       status: String(host.status) === '0' ? 'monitored' : 'unmonitored',
       groups: (host.hostgroups ?? []).map(group => group.name),
     },
@@ -717,8 +662,21 @@ export async function compareCapacity(client, options = {}) {
     ioTarget: io?.target ?? null,
     ioSource: io?.source ?? null,
     guest: Object.keys(guest).length === 0 ? null : guest,
+    guestInfo,
+    network: networkMetrics,
+    networkTarget: network?.target ?? null,
+    items: { total: items.length, truncated: target.itemsTruncated },
     notes: interpretations(metrics, ioMetrics, guest),
   }
+  if (network !== null && Object.keys(networkMetrics).length > 0) {
+    const text = periods.map(days => {
+      const rx = networkMetrics.rx?.periods[String(days)]
+      const tx = networkMetrics.tx?.periods[String(days)]
+      return `${days}d RX ${formatIo(rx?.avg, 'bytes')} / TX ${formatIo(tx?.avg, 'bytes')}`
+    }).join(', ')
+    result.notes.push(`Network traffic (${network.target}): ${text}. Link capacity is not known, so traffic volume alone does not prove saturation.`)
+  }
+  return result
 }
 
 /**
@@ -731,7 +689,7 @@ export function renderCapacity(result) {
   const lines = [
     `# Capacity comparison: ${result.host.host}`,
     '',
-    `**Groups:** ${result.host.groups.join(', ') || 'none'} · **Status:** ${result.host.status}${result.host.vps === null ? '' : ` · **VPS:** ${result.host.vps}`} · **Generated:** ${timestamp(result.generatedAt)}`,
+    `**Groups:** ${result.host.groups.join(', ') || 'none'} · **Status:** ${result.host.status}${result.host.vps === null ? '' : ` · **VPS:** ${result.host.vps}`}${result.guestInfo?.domainStatus ? ` (${result.guestInfo.domainStatus})` : ''}${result.guestInfo?.osName ? ` · **OS:** ${result.guestInfo.osName}` : ''} · **Generated:** ${timestamp(result.generatedAt)}`,
     '',
     `Windows: ${periods.map(day => `${day}d`).join(' / ')}. Averages are trend averages when trends exist; the p95 is computed from per-bucket maxima, not from raw samples.`,
     '',
@@ -779,12 +737,29 @@ export function renderCapacity(result) {
     }
     lines.push('', 'Read/write rates are per second; await is milliseconds; utilization is percent. When several devices exist, the busiest device by current read+write is shown.')
   }
+  const networkEntries = Object.entries(result.network ?? {})
+  lines.push('', `## Network traffic${result.networkTarget === null ? '' : ` (${result.networkTarget})`}`, '')
+  if (networkEntries.length === 0) {
+    lines.push('No network RX/TX series were found. Traffic is unavailable rather than zero.')
+  } else {
+    lines.push('| Direction | ' + periods.map(day => `${day}d avg`).join(' | ') + ` | ${periods[periods.length - 1]}d p95 | Coverage |`)
+    lines.push('| --- | ' + periods.map(() => '---').join(' | ') + ' | --- | --- |')
+    for (const [, metric] of networkEntries) {
+      const long = metric.periods[longestKey]
+      const cells = periods.map(day => formatIo(metric.periods[String(day)]?.avg, metric.unit))
+      lines.push(`| ${metric.label} | ${cells.join(' | ')} | ${formatIo(long.p95, metric.unit)} | ${long.coveragePct.toFixed(0)}% |`)
+    }
+  }
   if (result.guest !== null && result.guest !== undefined) {
     const guestEntries = Object.entries(result.guest)
     lines.push('', `## VPS CPU and memory${result.host.vps === null ? '' : ` (${result.host.vps})`}`, '')
     lines.push('| Metric | ' + periods.map(day => `${day}d avg`).join(' | ') + ` | ${periods[periods.length - 1]}d min | Coverage |`)
     lines.push('| --- | ' + periods.map(() => '---').join(' | ') + ' | --- | --- |')
     for (const [, metric] of guestEntries) {
+      if (metric.value !== undefined) {
+        lines.push(`| ${metric.label} | ${formatIo(metric.value, metric.unit)} | ${periods.slice(1).map(() => 'current').join(' | ')} | current | current |`)
+        continue
+      }
       const long = metric.periods[longestKey]
       const cells = periods.map(day => {
         const period = metric.periods[String(day)]
@@ -824,6 +799,14 @@ export function renderCapacity(result) {
   const missing = ['cpu', 'memory', 'disk'].filter(key => result.metrics[key] === null)
   if (missing.length > 0) {
     lines.push('', `Missing metrics: ${missing.join(', ')}. The host may use custom item keys or collect only raw I/O counters.`)
+  }
+  if (result.items?.truncated) {
+    lines.push('', 'The host item catalog reached its configured cap; missing metrics must be queried by exact key before treating them as absent.')
+  }
+  const truncatedMetrics = [...Object.values(result.metrics), ...Object.values(result.io ?? {}), ...Object.values(result.guest ?? {}), ...Object.values(result.network ?? {})]
+    .filter(metric => metric !== null && metric.periods !== undefined && Object.values(metric.periods).some(period => period.truncated))
+  if (truncatedMetrics.length > 0) {
+    lines.push('', `History limit reached for: ${truncatedMetrics.map(metric => metric.label).join(', ')}. These averages are capped samples, not complete-window values.`)
   }
   const short = []
   for (const day of periods) {

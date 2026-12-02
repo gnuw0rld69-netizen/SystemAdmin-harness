@@ -39,6 +39,8 @@ test('registers the documented tool set with valid schemas', () => {
     'zabbix_capacity',
     'zabbix_history',
     'zabbix_host',
+    'zabbix_metric_history',
+    'zabbix_metrics',
     'zabbix_overview',
     'zabbix_problems',
     'zabbix_report',

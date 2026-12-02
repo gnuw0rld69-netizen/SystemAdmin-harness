@@ -28,6 +28,8 @@ Commands:
   host NAME [--window HOURS]
   history HOST ITEM [--window HOURS] [--limit N]
   capacity [HOST] [--vps GUEST] [--periods 7,30,90]
+  metrics [HOST] [--vps GUEST] [--category NAME] [--query TEXT]
+  metric-history ITEM_ID [--window HOURS] [--source auto|history|trend]
   analyze [--scope instance|group|host] [--target NAME] [--days N] [--detail summary|full]
   report  [--scope instance|group|host] [--target NAME] [--days N] [--path FILE] [--overwrite]
   api METHOD [JSON_PARAMS]
@@ -159,6 +161,28 @@ async function main() {
       item: positional[1],
       window_hours: integerFlag(flags.window, 24),
       limit: integerFlag(flags.limit, 300),
+    }) + '\n')
+    return 0
+  }
+  if (command === 'metrics') {
+    if (positional[0] === undefined && flags.vps === undefined) throw new Error('metrics requires a host name or --vps GUEST')
+    process.stdout.write(await runTool(tools, 'zabbix_metrics', {
+      host: positional[0] ?? '',
+      ...flags.vps === 'true' || flags.vps === undefined ? {} : { vps: flags.vps },
+      ...flags.category === undefined ? {} : { category: flags.category },
+      ...flags.query === undefined ? {} : { query: flags.query },
+      ...flags.limit === undefined ? {} : { limit: integerFlag(flags.limit, 100) },
+      ...flags.includeUnsupported === 'true' ? { include_unsupported: true } : {},
+    }) + '\n')
+    return 0
+  }
+  if (command === 'metric-history') {
+    if (positional[0] === undefined) throw new Error('metric-history requires an item id')
+    process.stdout.write(await runTool(tools, 'zabbix_metric_history', {
+      item_id: positional[0],
+      window_hours: integerFlag(flags.window, 24),
+      limit: integerFlag(flags.limit, 5_000),
+      source: flags.source ?? 'auto',
     }) + '\n')
     return 0
   }

@@ -167,6 +167,7 @@ export async function startMockZabbix(options = {}) {
           })
         }
         if (params.search?.key_ !== undefined) rows = rows.filter(item => matchesSearch(item.key_, params.search.key_))
+        if (params.filter?.key_ !== undefined) rows = rows.filter(item => matchesFilter(item.key_, params.filter.key_))
         if (params.filter?.state !== undefined) rows = rows.filter(item => matchesFilter(item.state, params.filter.state))
         if (params.limit !== undefined) rows = rows.slice(0, Number(params.limit))
         reply({ result: rows })
